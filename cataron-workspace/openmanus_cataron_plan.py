@@ -22,6 +22,26 @@ class WorkPlan:
     def snapshot(self):
         return {"steps": [asdict(step) for step in self.steps]}
 
+    @classmethod
+    def resume(cls, snapshot):
+        """Restore reported progress, starting a fresh attempt at the first unfinished milestone."""
+        rows = snapshot.get("steps") if isinstance(snapshot, dict) else None
+        if not isinstance(rows, list) or not 2 <= len(rows) <= 6:
+            raise PlanError("Invalid Work checkpoint.")
+        plan = cls()
+        plan.apply(action="create", goals=[row.get("goal") if isinstance(row, dict) else None for row in rows])
+        for index, row in enumerate(rows):
+            status = row.get("status")
+            if status not in ("done", "active", "blocked", "pending"):
+                raise PlanError("Invalid Work checkpoint milestone.")
+            if status != "done":
+                if any(not isinstance(later, dict) or later.get("status") != "pending"
+                       for later in rows[index + 1:]):
+                    raise PlanError("Invalid Work checkpoint order.")
+                return plan
+            plan.apply(action="report", step=index, outcome="done", summary=row.get("summary"))
+        return plan
+
     def apply(self, *, action, goals=None, step=None, outcome=None, summary=None):
         if action == "create":
             if self.steps:
