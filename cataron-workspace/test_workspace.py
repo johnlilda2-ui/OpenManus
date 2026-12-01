@@ -13,7 +13,7 @@ from openmanus_cataron_workspace import (
 TASK = "2cb400fe-df78-4fbb-8e5e-ac2bf103e3dc"
 
 
-def fixture():
+def fixture(**policy):
     provider = Mock()
     provider.snapshot.get.return_value = SimpleNamespace(
         id="snapshot-id", name="snapshot", state=SimpleNamespace(value="active"),
@@ -25,7 +25,7 @@ def fixture():
     sandbox.fs.download_file_stream.side_effect = lambda *a, **kw: (part for part in [b'{"x":1}'])
     context = artifact_workspace(
         api_key="fake", snapshot_id="snapshot-id", snapshot_name="snapshot", task_id=TASK,
-        check=lambda: None, client=lambda cfg: nullcontext(SimpleNamespace(v0=provider)),
+        check=lambda: None, client=lambda cfg: nullcontext(SimpleNamespace(v0=provider)), **policy,
     )
     return provider, sandbox, context
 
@@ -59,6 +59,17 @@ def test_setup_failure_still_deletes():
     with pytest.raises(WorkspaceError), context:
         pytest.fail("unexpected workspace")
     provider.delete.assert_called_once()
+
+
+def test_configured_lifetime_and_idle_are_independent_provider_limits():
+    provider, _, context = fixture(wall_minutes=12, idle_minutes=3)
+    with context:
+        assert provider.create.call_args.args[0].ttl_minutes == 12
+        assert provider.create.call_args.args[0].auto_stop_interval == 3
+    provider, _, context = fixture(wall_minutes=12, idle_minutes=12)
+    with pytest.raises(WorkspaceError), context:
+        pytest.fail("unexpected workspace")
+    provider.create.assert_not_called()
 
 
 def test_misconfigured_sandbox_is_deleted_before_any_commands():

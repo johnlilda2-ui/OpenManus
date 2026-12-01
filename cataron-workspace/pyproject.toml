@@ -9,4 +9,4 @@ requires-python = ">=3.12"
 dependencies = ["daytona[v0-sdk]==2.4.1"]
 
 [tool.setuptools]
-py-modules = ["openmanus_cataron_workspace"]
+py-modules = ["openmanus_cataron_workspace", "openmanus_cataron_plan"]

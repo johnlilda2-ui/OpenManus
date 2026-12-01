@@ -1,6 +1,7 @@
 from platform_core.app_builder import build_app_builder_steps, project_workspace
 from platform_core.model_router import resolve_profile
 from platform_core.workflows import normalize_steps
+import pytest
 
 
 def test_app_builder_has_autonomous_release_phases():
@@ -52,3 +53,11 @@ def test_model_router_falls_back_to_default_profile():
 
 def test_project_workspace_is_deterministic():
     assert project_workspace("abc") == "workspace/projects/abc"
+
+
+def test_explicit_host_profiles_and_invalid_project_paths():
+    assert resolve_profile("designer", "review", configured={"default", "review"}).config_name == "review"
+    with pytest.raises(ValueError):
+        project_workspace("../another-project")
+    with pytest.raises(ValueError):
+        resolve_profile("designer", configured={"review"})

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
+
+from .workflows import normalize_steps
 
 @dataclass(frozen=True)
 class BuilderStep:
@@ -11,6 +14,8 @@ class BuilderStep:
     browser_required: bool = False
 
 def project_workspace(project_id: str) -> str:
+    if not isinstance(project_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", project_id):
+        raise ValueError("Invalid project identifier")
     return f"workspace/projects/{project_id}"
 
 def build_app_builder_steps(project_id: str, requirements: str) -> list[dict]:
@@ -46,4 +51,8 @@ Re-run browser QA after repair using the same preview when possible. Exercise th
         ("Final security and release review", "reviewer", f"""{shared}
 Perform a final release review for secrets, unsafe debug settings, missing environment documentation, authorization bypasses, insecure input handling, dependency/config mistakes, and broken setup instructions. Read the QA/release reports. Fix local issues. Produce {workspace}/RELEASE_CHECKLIST.md and {workspace}/FINAL_REPORT.md stating verified checks, unverified checks, blockers, and preview URL.""", 1, False),
     ]
-    return [{"name": name, "prompt": prompt, "model_profile": role, "role": role, "max_attempts": attempts, "browser_required": browser_required} for name, role, prompt, attempts, browser_required in phase_data]
+    return normalize_steps([
+        {"name": name, "prompt": prompt, "model_profile": role, "role": role,
+         "max_attempts": attempts, "browser_required": browser_required}
+        for name, role, prompt, attempts, browser_required in phase_data
+    ])

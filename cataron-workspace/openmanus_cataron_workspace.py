@@ -20,6 +20,7 @@ MAX_CPU = 2
 MAX_MEMORY = 4
 MAX_DISK = 5
 MAX_ARTIFACT_BYTES = 96_000
+MAX_EXPORT_BYTES = 2_000_000
 SUFFIXES = {".txt": "text/plain", ".csv": "text/csv", ".json": "application/json"}
 ARTIFACT_ROOT = PurePosixPath("/tmp/cataron-artifacts")
 
@@ -66,6 +67,13 @@ class ArtifactWorkspace:
 
     def write_document(self, filename, content):
         mime, expected = text_artifact(filename, content)
+        return mime, self.write_artifact(filename, expected)
+
+    def write_artifact(self, filename: str, expected: bytes) -> bytes:
+        if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", filename):
+            raise WorkspaceError("Invalid artifact filename.")
+        if not isinstance(expected, bytes) or not 0 < len(expected) <= MAX_EXPORT_BYTES:
+            raise WorkspaceError("The document exceeds the workspace size limit.")
         if time.monotonic() + 5 >= self.deadline:
             raise WorkspaceError("The workspace deadline is too close to write a document.")
         path = str(ARTIFACT_ROOT / filename)
@@ -78,15 +86,20 @@ class ArtifactWorkspace:
                 actual.extend(chunk)
         if actual != expected:
             raise WorkspaceError("The workspace document failed readback verification.")
-        return mime, bytes(actual)
+        return bytes(actual)
 
 
 @contextmanager
-def artifact_workspace(*, api_key, snapshot_id, snapshot_name, task_id, check, client=Daytona):
+def artifact_workspace(
+    *, api_key, snapshot_id, snapshot_name, task_id, check, client=Daytona,
+    wall_minutes=TTL_MINUTES, idle_minutes=2,
+):
     """Allocate once and confirm cleanup. The provider's wall-clock TTL survives worker exits."""
     identity = UUID(task_id).hex
     if not api_key or not snapshot_id or not snapshot_name:
         raise WorkspaceError("A verified Daytona snapshot and server credential are required.")
+    if type(wall_minutes) is not int or type(idle_minutes) is not int or not 1 <= idle_minutes < wall_minutes <= 30:
+        raise WorkspaceError("Set a positive idle timeout below the workspace lifetime, up to 30 minutes.")
     check()
     with client(DaytonaConfig(api_key=api_key, request_timeout=8, otel_enabled=False)) as root:
         daytona = root.v0
@@ -96,10 +109,10 @@ def artifact_workspace(*, api_key, snapshot_id, snapshot_name, task_id, check, c
                 not 0 < snapshot.mem <= MAX_MEMORY or not 0 < snapshot.disk <= MAX_DISK):
             raise WorkspaceError("The configured snapshot exceeds the CPU workspace authorization.")
         check()
-        deadline = time.monotonic() + TTL_MINUTES * 60
+        deadline = time.monotonic() + wall_minutes * 60
         sandbox = daytona.create(CreateSandboxFromSnapshotParams(
             name=f"cataron-{identity}", snapshot=snapshot.id, public=False, network_block_all=True,
-            labels={"cataron-task": identity}, ttl_minutes=TTL_MINUTES, auto_stop_interval=2,
+            labels={"cataron-task": identity}, ttl_minutes=wall_minutes, auto_stop_interval=idle_minutes,
             auto_delete_interval=0, queue_timeout=1,
         ), timeout=30)
         try:
