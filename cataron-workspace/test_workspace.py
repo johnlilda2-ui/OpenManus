@@ -20,6 +20,7 @@ def fixture():
         gpu=0, cpu=2, mem=4, disk=5,
     )
     sandbox = provider.create.return_value
+    sandbox.configure_mock(public=False, network_block_all=True, gpu=0, cpu=2, memory=4, disk=5)
     sandbox.process.exec.return_value.exit_code = 0
     sandbox.fs.download_file_stream.side_effect = lambda *a, **kw: (part for part in [b'{"x":1}'])
     context = artifact_workspace(
@@ -35,6 +36,7 @@ def test_private_cpu_configuration_verified_file_and_cleanup():
         assert workspace.write_document("output.json", '{"x":1}') == ("application/json", b'{"x":1}')
     params = provider.create.call_args.args[0]
     assert params.name == "cataron-" + UUID(TASK).hex
+    assert params.snapshot == "snapshot-id" and params.queue_timeout == 1
     assert params.public is False and params.network_block_all
     assert params.ttl_minutes == 4 and params.auto_stop_interval == 2
     assert params.env_vars is None and params.secrets is None
@@ -56,6 +58,15 @@ def test_setup_failure_still_deletes():
     sandbox.process.exec.return_value.exit_code = 1
     with pytest.raises(WorkspaceError), context:
         pytest.fail("unexpected workspace")
+    provider.delete.assert_called_once()
+
+
+def test_misconfigured_sandbox_is_deleted_before_any_commands():
+    provider, sandbox, context = fixture()
+    sandbox.public = True
+    with pytest.raises(WorkspaceError), context:
+        pytest.fail("unexpected workspace")
+    sandbox.process.exec.assert_not_called()
     provider.delete.assert_called_once()
 
 

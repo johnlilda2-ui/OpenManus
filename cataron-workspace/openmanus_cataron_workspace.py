@@ -98,12 +98,16 @@ def artifact_workspace(*, api_key, snapshot_id, snapshot_name, task_id, check, c
         check()
         deadline = time.monotonic() + TTL_MINUTES * 60
         sandbox = daytona.create(CreateSandboxFromSnapshotParams(
-            name=f"cataron-{identity}", snapshot=snapshot.name, public=False, network_block_all=True,
+            name=f"cataron-{identity}", snapshot=snapshot.id, public=False, network_block_all=True,
             labels={"cataron-task": identity}, ttl_minutes=TTL_MINUTES, auto_stop_interval=2,
-            auto_delete_interval=0,
+            auto_delete_interval=0, queue_timeout=1,
         ), timeout=30)
         try:
             check()
+            if (sandbox.public is not False or sandbox.network_block_all is not True or
+                    sandbox.gpu != 0 or not 0 < sandbox.cpu <= MAX_CPU or
+                    not 0 < sandbox.memory <= MAX_MEMORY or not 0 < sandbox.disk <= MAX_DISK):
+                raise WorkspaceError("Daytona did not confirm the private CPU workspace configuration.")
             setup = sandbox.process.exec(
                 "umask 077; mkdir -- /tmp/cataron-artifacts", timeout=5
             )
