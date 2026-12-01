@@ -1,3 +1,5 @@
+import shlex
+import subprocess
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -85,6 +87,30 @@ def test_readback_failure_still_deletes():
     provider, _, context = fixture()
     with pytest.raises(WorkspaceError), context as workspace:
         workspace.write_document("output.txt", "wrong")
+    provider.delete.assert_called_once()
+
+
+def test_python_runner_uses_remote_process_contract_and_bounds_output(tmp_path):
+    provider, sandbox, context = fixture()
+
+    def run_locally(command, cwd=None, timeout=None):
+        if cwd is None:
+            return SimpleNamespace(exit_code=0)
+        assert cwd == "/tmp/cataron-artifacts" and timeout == 14
+        process = subprocess.run(shlex.split(command), cwd=tmp_path, capture_output=True,
+                                 text=True, timeout=timeout)
+        return SimpleNamespace(exit_code=process.returncode, result=process.stdout)
+
+    sandbox.process.exec.side_effect = run_locally
+    with context as workspace:
+        report = workspace.run_python("print('Total:', 2 + 3)")
+        assert report == {"status": "finished", "exit_code": 0, "output": "Total: 5\n"}
+        report = workspace.run_python("raise ValueError('fixture')")
+        assert report["exit_code"] == 1 and "ValueError: fixture" in report["output"]
+        report = workspace.run_python("print('a' * 7000)")
+        assert report["status"] == "output_limit" and len(report["output"]) == 4096
+        with pytest.raises(WorkspaceError):
+            workspace.run_python("x" * 8001)
     provider.delete.assert_called_once()
 
 

@@ -1,6 +1,8 @@
 """Private Daytona workspaces for CATARON's bounded artifact tool."""
 
+import json
 import re
+import shlex
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -23,6 +25,49 @@ MAX_ARTIFACT_BYTES = 96_000
 MAX_EXPORT_BYTES = 2_000_000
 SUFFIXES = {".txt": "text/plain", ".csv": "text/csv", ".json": "application/json"}
 ARTIFACT_ROOT = PurePosixPath("/tmp/cataron-artifacts")
+PYTHON_RUNNER = r"""
+import json
+import os
+import selectors
+import signal
+import subprocess
+import sys
+import time
+
+with subprocess.Popen(
+    [sys.executable, "-I", "-B", "-c", sys.argv[1]], stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+    env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8"},
+) as child, selectors.DefaultSelector() as selector:
+    deadline = time.monotonic() + 8
+    selector.register(child.stdout, selectors.EVENT_READ)
+    output = bytearray()
+    status = "finished"
+    try:
+        while len(output) <= 4096:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                status = "timed_out"
+                break
+            chunk = os.read(child.stdout.fileno(), 4097 - len(output))
+            if not chunk:
+                try:
+                    child.wait(timeout=max(.001, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    status = "timed_out"
+                break
+            output.extend(chunk)
+        if len(output) > 4096:
+            status = "output_limit"
+    finally:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    child.wait(timeout=1)
+    print(json.dumps({"status": status, "exit_code": child.returncode,
+                      "output": output[:4096].decode("utf-8", errors="replace")}))
+"""
 
 
 def text_artifact(filename, content):
@@ -60,6 +105,17 @@ def _reject_json_constant(value):
     raise ValueError(value)
 
 
+def validate_python(code):
+    if not isinstance(code, str) or not code.strip() or "\0" in code:
+        raise WorkspaceError("Provide a nonempty Python snippet.")
+    try:
+        size = len(code.encode("utf-8"))
+    except UnicodeError:
+        raise WorkspaceError("Python must be valid UTF-8.") from None
+    if size > 8000:
+        raise WorkspaceError("Python snippets are limited to 8 KB.")
+
+
 @dataclass
 class ArtifactWorkspace:
     sandbox: object
@@ -68,6 +124,24 @@ class ArtifactWorkspace:
     def write_document(self, filename, content):
         mime, expected = text_artifact(filename, content)
         return mime, self.write_artifact(filename, expected)
+
+    def run_python(self, code):
+        validate_python(code)
+        if time.monotonic() + 15 >= self.deadline:
+            raise WorkspaceError("The workspace deadline is too close to run Python.")
+        command = shlex.join(["timeout", "-k", "1", "11", "python3", "-I", "-B", "-c", PYTHON_RUNNER, code])
+        result = self.sandbox.process.exec(command, cwd=str(ARTIFACT_ROOT), timeout=14)
+        if result.exit_code != 0 or not isinstance(result.result, str) or len(result.result) > 30_000:
+            raise WorkspaceError("The workspace Python runner did not return a result.")
+        try:
+            report = json.loads(result.result)
+            if (not isinstance(report, dict) or report.get("status") not in ("finished", "timed_out", "output_limit")
+                    or type(report.get("exit_code")) is not int or not isinstance(report.get("output"), str)
+                    or len(report["output"]) > 4096):
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise WorkspaceError("The workspace Python runner returned an invalid result.") from None
+        return {field: report[field] for field in ("status", "exit_code", "output")}
 
     def write_artifact(self, filename: str, expected: bytes) -> bytes:
         if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", filename):
