@@ -106,12 +106,12 @@ class SandboxSettings(BaseModel):
 
 
 class DaytonaSettings(BaseModel):
-    daytona_api_key: str
+    daytona_api_key: str = ""
     daytona_server_url: Optional[str] = Field(
         "https://app.daytona.io/api", description=""
     )
     daytona_target: Optional[str] = Field("us", description="enum ['eu', 'us']")
-    sandbox_image_name: Optional[str] = Field("whitezxj/sandbox:0.1.0", description="")
+    sandbox_image_name: Optional[str] = Field(None, description="Reviewed image pinned by digest")
     sandbox_entrypoint: Optional[str] = Field(
         "/usr/bin/supervisord -n -c /etc/supervisor/conf.d/supervisord.conf",
         description="",
@@ -120,7 +120,7 @@ class DaytonaSettings(BaseModel):
     #     None, description="ID of the daytona sandbox to use, if any"
     # )
     VNC_password: Optional[str] = Field(
-        "123456", description="VNC password for the vnc service in sandbox"
+        None, description="Optional VNC password. A random password is used by default."
     )
 
 

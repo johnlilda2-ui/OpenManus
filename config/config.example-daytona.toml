@@ -100,9 +100,9 @@ temperature = 0.0                          # Controls randomness for vision mode
 daytona_api_key = ""
 #daytona_server_url = "https://app.daytona.io/api"
 #daytona_target = "us"                                   #Daytona is currently available in the following regions:United States (us)、Europe (eu)
-#sandbox_image_name = "whitezxj/sandbox:0.1.0"           #If you don't use this default image,sandbox tools may be useless
+#sandbox_image_name = "registry.example/desktop@sha256:<reviewed digest>"
 #sandbox_entrypoint = "/usr/bin/supervisord -n -c /etc/supervisor/conf.d/supervisord.conf"   #If you change this entrypoint,server in sandbox may be useless
-#VNC_password =                                          #The password you set to log in sandbox by VNC,it will be 123456 if you don't set
+# Use DAYTONA_API_KEY in the environment. Leave VNC_password unset to generate it.
 
 # MCP (Model Context Protocol) configuration
 [mcp]

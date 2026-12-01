@@ -1,4 +1,5 @@
 import os
+from pathlib import PurePosixPath
 
 
 # Files to exclude from operations
@@ -70,18 +71,16 @@ def clean_path(path: str, workspace_path: str = "/workspace") -> str:
     Returns:
         The cleaned path, relative to the workspace
     """
-    # Remove any leading slash
-    path = path.lstrip("/")
-
-    # Remove workspace prefix if present
-    if path.startswith(workspace_path.lstrip("/")):
-        path = path[len(workspace_path.lstrip("/")) :]
-
-    # Remove workspace/ prefix if present
-    if path.startswith("workspace/"):
-        path = path[9:]
-
-    # Remove any remaining leading slash
-    path = path.lstrip("/")
-
-    return path
+    if not path or "\x00" in path or "\\" in path:
+        raise ValueError("Invalid workspace path")
+    root = PurePosixPath(workspace_path)
+    requested = PurePosixPath(path)
+    if ".." in requested.parts:
+        raise ValueError("Paths cannot traverse outside the workspace")
+    if requested.is_absolute():
+        requested = requested.relative_to(root)
+    elif requested.is_relative_to(root.relative_to("/")):
+        requested = requested.relative_to(root.relative_to("/"))
+    if not requested.parts:
+        raise ValueError("A file path is required")
+    return requested.as_posix()

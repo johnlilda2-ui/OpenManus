@@ -119,9 +119,7 @@ class SandboxShellTool(SandboxToolsBase):
         # Execute command in session
         from app.daytona.sandbox import SessionExecuteRequest
 
-        req = SessionExecuteRequest(
-            command=command, run_async=False, cwd=self.workspace_path
-        )
+        req = SessionExecuteRequest(command=command, run_async=False)
 
         response = self.sandbox.process.execute_session_command(
             session_id=session_id,
@@ -183,7 +181,7 @@ class SandboxShellTool(SandboxToolsBase):
                 start_time = time.time()
                 while (time.time() - start_time) < timeout:
                     # Wait a bit before checking
-                    time.sleep(2)
+                    await asyncio.sleep(2)
 
                     # Check if session still exists (command might have exited)
                     check_result = await self._execute_raw_command(

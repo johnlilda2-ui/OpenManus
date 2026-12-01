@@ -1,12 +1,12 @@
+import asyncio
 from typing import Dict, List, Optional
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 from app.agent.browser import BrowserContextHelper
 from app.agent.toolcall import ToolCallAgent
 from app.config import config
 from app.daytona.sandbox import create_sandbox, delete_sandbox
-from app.daytona.tool_base import SandboxToolsBase
 from app.logger import logger
 from app.prompt.manus import NEXT_STEP_PROMPT, SYSTEM_PROMPT
 from app.tool import Terminate, ToolCollection
@@ -52,7 +52,7 @@ class SandboxManus(ToolCallAgent):
         default_factory=dict
     )  # server_id -> url/command
     _initialized: bool = False
-    sandbox_link: Optional[dict[str, dict[str, str]]] = Field(default_factory=dict)
+    _sandbox_id: Optional[str] = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def initialize_helper(self) -> "SandboxManus":
@@ -73,42 +73,14 @@ class SandboxManus(ToolCallAgent):
         self,
         password: str = config.daytona.VNC_password,
     ) -> None:
-        try:
-            # 创建新沙箱
-            if password:
-                sandbox = create_sandbox(password=password)
-                self.sandbox = sandbox
-            else:
-                raise ValueError("password must be provided")
-            vnc_link = sandbox.get_preview_link(6080)
-            website_link = sandbox.get_preview_link(8080)
-            vnc_url = vnc_link.url if hasattr(vnc_link, "url") else str(vnc_link)
-            website_url = (
-                website_link.url if hasattr(website_link, "url") else str(website_link)
-            )
-
-            # Get the actual sandbox_id from the created sandbox
-            actual_sandbox_id = sandbox.id if hasattr(sandbox, "id") else "new_sandbox"
-            if not self.sandbox_link:
-                self.sandbox_link = {}
-            self.sandbox_link[actual_sandbox_id] = {
-                "vnc": vnc_url,
-                "website": website_url,
-            }
-            logger.info(f"VNC URL: {vnc_url}")
-            logger.info(f"Website URL: {website_url}")
-            SandboxToolsBase._urls_printed = True
-            sb_tools = [
-                SandboxBrowserTool(sandbox),
-                SandboxFilesTool(sandbox),
-                SandboxShellTool(sandbox),
-                SandboxVisionTool(sandbox),
-            ]
-            self.available_tools.add_tools(*sb_tools)
-
-        except Exception as e:
-            logger.error(f"Error initializing sandbox tools: {e}")
-            raise
+        sandbox = await asyncio.to_thread(create_sandbox, password)
+        self._sandbox_id = sandbox.id
+        self.available_tools.add_tools(
+            SandboxBrowserTool(sandbox),
+            SandboxFilesTool(sandbox),
+            SandboxShellTool(sandbox),
+            SandboxVisionTool(sandbox),
+        )
 
     async def initialize_mcp_servers(self) -> None:
         """Initialize connections to configured MCP servers."""
@@ -174,25 +146,16 @@ class SandboxManus(ToolCallAgent):
         self.available_tools = ToolCollection(*base_tools)
         self.available_tools.add_tools(*self.mcp_clients.tools)
 
-    async def delete_sandbox(self, sandbox_id: str) -> None:
-        """Delete a sandbox by ID."""
-        try:
-            await delete_sandbox(sandbox_id)
-            logger.info(f"Sandbox {sandbox_id} deleted successfully")
-            if sandbox_id in self.sandbox_link:
-                del self.sandbox_link[sandbox_id]
-        except Exception as e:
-            logger.error(f"Error deleting sandbox {sandbox_id}: {e}")
-            raise e
-
     async def cleanup(self):
-        """Clean up Manus agent resources."""
-        if self.browser_context_helper:
-            await self.browser_context_helper.cleanup_browser()
-        # Disconnect from all MCP servers only if we were initialized
-        if self._initialized:
-            await self.disconnect_mcp_server()
-            await self.delete_sandbox(self.sandbox.id if self.sandbox else "unknown")
+        try:
+            if self.browser_context_helper:
+                await self.browser_context_helper.cleanup_browser()
+            if self._initialized:
+                await self.disconnect_mcp_server()
+        finally:
+            if self._sandbox_id:
+                await delete_sandbox(self._sandbox_id)
+                self._sandbox_id = None
             self._initialized = False
 
     async def think(self) -> bool:

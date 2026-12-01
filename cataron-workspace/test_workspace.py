@@ -1,0 +1,76 @@
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import UUID
+
+import pytest
+from openmanus_cataron_workspace import (
+    WorkspaceError,
+    artifact_workspace,
+    text_artifact,
+)
+
+TASK = "2cb400fe-df78-4fbb-8e5e-ac2bf103e3dc"
+
+
+def fixture():
+    provider = Mock()
+    provider.snapshot.get.return_value = SimpleNamespace(
+        id="snapshot-id", name="snapshot", state=SimpleNamespace(value="active"),
+        gpu=0, cpu=2, mem=4, disk=5,
+    )
+    sandbox = provider.create.return_value
+    sandbox.process.exec.return_value.exit_code = 0
+    sandbox.fs.download_file_stream.side_effect = lambda *a, **kw: (part for part in [b'{"x":1}'])
+    context = artifact_workspace(
+        api_key="fake", snapshot_id="snapshot-id", snapshot_name="snapshot", task_id=TASK,
+        check=lambda: None, client=lambda cfg: nullcontext(SimpleNamespace(v0=provider)),
+    )
+    return provider, sandbox, context
+
+
+def test_private_cpu_configuration_verified_file_and_cleanup():
+    provider, sandbox, context = fixture()
+    with context as workspace:
+        assert workspace.write_document("output.json", '{"x":1}') == ("application/json", b'{"x":1}')
+    params = provider.create.call_args.args[0]
+    assert params.name == "cataron-" + UUID(TASK).hex
+    assert params.public is False and params.network_block_all
+    assert params.ttl_minutes == 4 and params.auto_stop_interval == 2
+    assert params.env_vars is None and params.secrets is None
+    sandbox.fs.upload_file.assert_called_once_with(b'{"x":1}', "/tmp/cataron-artifacts/output.json", timeout=5)
+    provider.delete.assert_called_once_with(sandbox, timeout=15, wait=True)
+
+
+@pytest.mark.parametrize("field,value", [("gpu", 1), ("cpu", 4), ("id", "wrong")])
+def test_ineligible_snapshot_never_allocates(field, value):
+    provider, _, context = fixture()
+    setattr(provider.snapshot.get.return_value, field, value)
+    with pytest.raises(WorkspaceError), context:
+        pytest.fail("unexpected workspace")
+    provider.create.assert_not_called()
+
+
+def test_setup_failure_still_deletes():
+    provider, sandbox, context = fixture()
+    sandbox.process.exec.return_value.exit_code = 1
+    with pytest.raises(WorkspaceError), context:
+        pytest.fail("unexpected workspace")
+    provider.delete.assert_called_once()
+
+
+def test_readback_failure_still_deletes():
+    provider, _, context = fixture()
+    with pytest.raises(WorkspaceError), context as workspace:
+        workspace.write_document("output.txt", "wrong")
+    provider.delete.assert_called_once()
+
+
+@pytest.mark.parametrize("name,value", [
+    ("../outside.json", "{}"), ("/tmp/a.txt", "a"), ("file.docx", "a"),
+    ("file.json", "NaN"), ("file.json", "{wrong}"), ("file.csv", "a,b\nx"),
+    ("file.txt", "x" * 96_001),
+])
+def test_bad_document_rejected(name, value):
+    with pytest.raises(WorkspaceError):
+        text_artifact(name, value)
