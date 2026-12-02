@@ -6,6 +6,7 @@ from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
+from daytona import DaytonaTimeoutError
 from openmanus_cataron_workspace import (
     WorkspaceError,
     artifact_workspace,
@@ -23,6 +24,8 @@ def fixture(**policy):
     )
     sandbox = provider.create.return_value
     sandbox.configure_mock(public=False, network_block_all=True, gpu=0, cpu=2, memory=4, disk=5)
+    sandbox.auto_stop_interval = policy.get("idle_minutes", 2)
+    sandbox.auto_delete_interval = 0
     sandbox.process.exec.return_value.exit_code = 0
     sandbox.fs.download_file_stream.side_effect = lambda *a, **kw: (part for part in [b'{"x":1}'])
     context = artifact_workspace(
@@ -90,18 +93,21 @@ def test_readback_failure_still_deletes():
     provider.delete.assert_called_once()
 
 
-def test_python_runner_uses_remote_process_contract_and_bounds_output(tmp_path):
-    provider, sandbox, context = fixture()
+def local_runner(sandbox, tmp_path, monkeypatch):
+    monkeypatch.setattr("openmanus_cataron_workspace.ARTIFACT_ROOT", tmp_path)
 
-    def run_locally(command, cwd=None, timeout=None):
-        if cwd is None:
+    def run_locally(command, timeout):
+        if command.startswith("umask"):
             return SimpleNamespace(exit_code=0)
-        assert cwd == "/tmp/cataron-artifacts" and timeout == 14
-        process = subprocess.run(shlex.split(command), cwd=tmp_path, capture_output=True,
-                                 text=True, timeout=timeout)
+        process = subprocess.run(shlex.split(command), capture_output=True, text=True, timeout=timeout)
         return SimpleNamespace(exit_code=process.returncode, result=process.stdout)
 
     sandbox.process.exec.side_effect = run_locally
+
+
+def test_python_runner_uses_remote_process_contract_and_bounds_output(tmp_path, monkeypatch):
+    provider, sandbox, context = fixture()
+    local_runner(sandbox, tmp_path, monkeypatch)
     with context as workspace:
         report = workspace.run_python("print('Total:', 2 + 3)")
         assert report == {"status": "finished", "exit_code": 0, "output": "Total: 5\n"}
@@ -114,6 +120,36 @@ def test_python_runner_uses_remote_process_contract_and_bounds_output(tmp_path):
     provider.delete.assert_called_once()
 
 
+def test_terminal_recovers_from_failure_and_uses_shared_workspace(tmp_path, monkeypatch):
+    provider, sandbox, context = fixture()
+    local_runner(sandbox, tmp_path, monkeypatch)
+    with context as workspace:
+        assert workspace.run_terminal(["cat", "test.txt"])["exit_code"] != 0
+        workspace.run_python("from pathlib import Path; Path('test.txt').write_text('verified')")
+        assert workspace.run_terminal(["cat", "test.txt"]) == {
+            "status": "finished", "exit_code": 0, "output": "verified",
+        }
+        marker = "$(printf unexpected)"
+        assert workspace.run_terminal(["printf", "%s", marker])["output"] == marker
+        assert workspace.run_terminal(["cataron-missing-command"])["exit_code"] == 127
+        with pytest.raises(WorkspaceError):
+            workspace.run_terminal(["/usr/bin/cat", "test.txt"])
+    provider.delete.assert_called_once()
+
+
+@pytest.mark.parametrize("same_task", [True, False])
+def test_timeout_only_deletes_matching_task_workspace(same_task):
+    provider, sandbox, context = fixture()
+    provider.create.side_effect = DaytonaTimeoutError("Timed out")
+    sandbox.name = "cataron-" + UUID(TASK).hex
+    sandbox.labels = {"cataron-task": UUID(TASK).hex if same_task else "other"}
+    provider.get.return_value = sandbox
+    with pytest.raises(WorkspaceError, match="did not finish"), context:
+        pytest.fail("unexpected workspace")
+    assert provider.delete.call_count == int(same_task)
+    assert provider.create.call_count == 1
+
+
 @pytest.mark.parametrize("name,value", [
     ("../outside.json", "{}"), ("/tmp/a.txt", "a"), ("file.docx", "a"),
     ("file.json", "NaN"), ("file.json", "{wrong}"), ("file.csv", "a,b\nx"),
@@ -122,3 +158,4 @@ def test_python_runner_uses_remote_process_contract_and_bounds_output(tmp_path):
 def test_bad_document_rejected(name, value):
     with pytest.raises(WorkspaceError):
         text_artifact(name, value)
+

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from uuid import UUID
 
-from daytona import Daytona, DaytonaConfig
+from daytona import Daytona, DaytonaConfig, DaytonaError, DaytonaNotFoundError, DaytonaTimeoutError
 from daytona.v0 import CreateSandboxFromSnapshotParams
 
 
@@ -25,7 +25,7 @@ MAX_ARTIFACT_BYTES = 96_000
 MAX_EXPORT_BYTES = 2_000_000
 SUFFIXES = {".txt": "text/plain", ".csv": "text/csv", ".json": "application/json"}
 ARTIFACT_ROOT = PurePosixPath("/tmp/cataron-artifacts")
-PYTHON_RUNNER = r"""
+PROCESS_RUNNER = r"""
 import json
 import os
 import selectors
@@ -34,12 +34,24 @@ import subprocess
 import sys
 import time
 
-with subprocess.Popen(
-    [sys.executable, "-I", "-B", "-c", sys.argv[1]], stdin=subprocess.DEVNULL,
-    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
-    env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8"},
-) as child, selectors.DefaultSelector() as selector:
-    deadline = time.monotonic() + 8
+argv = json.loads(sys.argv[1])
+directory = os.open(sys.argv[2], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    os.fchdir(directory)
+finally:
+    os.close(directory)
+try:
+    child = subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, start_new_session=True,
+        env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8"},
+    )
+except OSError as error:
+    code = 127 if isinstance(error, FileNotFoundError) else 126
+    print(json.dumps({"status": "finished", "exit_code": code, "output": error.strerror}))
+    sys.exit(0)
+with child, selectors.DefaultSelector() as selector:
+    deadline = time.monotonic() + int(sys.argv[3])
     selector.register(child.stdout, selectors.EVENT_READ)
     output = bytearray()
     status = "finished"
@@ -116,6 +128,19 @@ def validate_python(code):
         raise WorkspaceError("Python snippets are limited to 8 KB.")
 
 
+def validate_command(argv):
+    if (not isinstance(argv, list) or not 1 <= len(argv) <= 32
+            or any(not isinstance(arg, str) or "\0" in arg for arg in argv)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}", argv[0])):
+        raise WorkspaceError("Provide an executable name and its argument list.")
+    try:
+        size = sum(len(arg.encode("utf-8")) for arg in argv)
+    except UnicodeError:
+        raise WorkspaceError("Command arguments must be valid UTF-8.") from None
+    if size > 8000:
+        raise WorkspaceError("Command arguments are limited to 8 KB.")
+
+
 @dataclass
 class ArtifactWorkspace:
     sandbox: object
@@ -127,12 +152,25 @@ class ArtifactWorkspace:
 
     def run_python(self, code):
         validate_python(code)
-        if time.monotonic() + 15 >= self.deadline:
-            raise WorkspaceError("The workspace deadline is too close to run Python.")
-        command = shlex.join(["timeout", "-k", "1", "11", "python3", "-I", "-B", "-c", PYTHON_RUNNER, code])
-        result = self.sandbox.process.exec(command, cwd=str(ARTIFACT_ROOT), timeout=14)
+        return self._run_process(["python3", "-I", "-B", "-c", code], 8)
+
+    def run_terminal(self, argv):
+        validate_command(argv)
+        return self._run_process(argv, 24)
+
+    def _run_process(self, argv, seconds):
+        if time.monotonic() + seconds + 7 >= self.deadline:
+            raise WorkspaceError("The workspace deadline is too close to start a command.")
+        command = shlex.join([
+            "timeout", "-k", "1", str(seconds + 3), "python3", "-I", "-B", "-c",
+            PROCESS_RUNNER, json.dumps(argv), str(ARTIFACT_ROOT), str(seconds),
+        ])
+        try:
+            result = self.sandbox.process.exec(command, timeout=seconds + 6)
+        except DaytonaError:
+            raise WorkspaceError("Daytona could not return a command result.") from None
         if result.exit_code != 0 or not isinstance(result.result, str) or len(result.result) > 30_000:
-            raise WorkspaceError("The workspace Python runner did not return a result.")
+            raise WorkspaceError("The workspace command runner did not return a result.")
         try:
             report = json.loads(result.result)
             if (not isinstance(report, dict) or report.get("status") not in ("finished", "timed_out", "output_limit")
@@ -140,7 +178,7 @@ class ArtifactWorkspace:
                     or len(report["output"]) > 4096):
                 raise ValueError
         except (ValueError, RecursionError):
-            raise WorkspaceError("The workspace Python runner returned an invalid result.") from None
+            raise WorkspaceError("The workspace command runner returned an invalid result.") from None
         return {field: report[field] for field in ("status", "exit_code", "output")}
 
     def write_artifact(self, filename: str, expected: bytes) -> bytes:
@@ -184,14 +222,28 @@ def artifact_workspace(
             raise WorkspaceError("The configured snapshot exceeds the CPU workspace authorization.")
         check()
         deadline = time.monotonic() + wall_minutes * 60
-        sandbox = daytona.create(CreateSandboxFromSnapshotParams(
-            name=f"cataron-{identity}", snapshot=snapshot.id, public=False, network_block_all=True,
-            labels={"cataron-task": identity}, ttl_minutes=wall_minutes, auto_stop_interval=idle_minutes,
-            auto_delete_interval=0, queue_timeout=1,
-        ), timeout=30)
+        name = f"cataron-{identity}"
+        labels = {"cataron-task": identity}
+        try:
+            sandbox = daytona.create(CreateSandboxFromSnapshotParams(
+                name=name, snapshot=snapshot.id, public=False, network_block_all=True,
+                labels=labels, ttl_minutes=wall_minutes, auto_stop_interval=idle_minutes,
+                auto_delete_interval=0, queue_timeout=1,
+            ), timeout=30)
+        except DaytonaTimeoutError:
+            # Allocation may have succeeded. Recover only this task's named workspace.
+            try:
+                candidate = daytona.get(name, request_timeout=5)
+                if candidate.name == name and candidate.labels.get("cataron-task") == identity:
+                    daytona.delete(candidate, timeout=15, wait=True)
+            except DaytonaError:
+                # The provider wall-clock TTL remains in force even when cleanup is unconfirmed.
+                pass
+            raise WorkspaceError("The workspace allocation did not finish in time.") from None
         try:
             check()
             if (sandbox.public is not False or sandbox.network_block_all is not True or
+                    sandbox.auto_stop_interval != idle_minutes or sandbox.auto_delete_interval != 0 or
                     sandbox.gpu != 0 or not 0 < sandbox.cpu <= MAX_CPU or
                     not 0 < sandbox.memory <= MAX_MEMORY or not 0 < sandbox.disk <= MAX_DISK):
                 raise WorkspaceError("Daytona did not confirm the private CPU workspace configuration.")
@@ -202,4 +254,7 @@ def artifact_workspace(
                 raise WorkspaceError("Could not prepare the private artifact directory.")
             yield ArtifactWorkspace(sandbox, deadline)
         finally:
-            daytona.delete(sandbox, timeout=15, wait=True)
+            try:
+                daytona.delete(sandbox, timeout=15, wait=True)
+            except DaytonaNotFoundError:
+                pass
