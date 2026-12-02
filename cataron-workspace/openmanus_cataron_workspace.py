@@ -204,11 +204,11 @@ class ArtifactWorkspace:
 @contextmanager
 def artifact_workspace(
     *, api_key, snapshot_id, snapshot_name, task_id, check, client=Daytona,
-    wall_minutes=TTL_MINUTES, idle_minutes=2,
+    wall_minutes=TTL_MINUTES, idle_minutes=2, browser_domains=(),
 ):
     """Allocate once and confirm cleanup. The provider's wall-clock TTL survives worker exits."""
     identity = UUID(task_id).hex
-    if not api_key or not snapshot_id or not snapshot_name:
+    if not api_key or not snapshot_name:
         raise WorkspaceError("A verified Daytona snapshot and server credential are required.")
     if type(wall_minutes) is not int or type(idle_minutes) is not int or not 1 <= idle_minutes < wall_minutes <= 30:
         raise WorkspaceError("Set a positive idle timeout below the workspace lifetime, up to 30 minutes.")
@@ -216,7 +216,7 @@ def artifact_workspace(
     with client(DaytonaConfig(api_key=api_key, request_timeout=8, otel_enabled=False)) as root:
         daytona = root.v0
         snapshot = daytona.snapshot.get(snapshot_name)
-        if (snapshot.id != snapshot_id or snapshot.state.value != "active" or
+        if (not snapshot.id or (snapshot_id and snapshot.id != snapshot_id) or snapshot.state.value != "active" or
                 snapshot.gpu != 0 or not 0 < snapshot.cpu <= MAX_CPU or
                 not 0 < snapshot.mem <= MAX_MEMORY or not 0 < snapshot.disk <= MAX_DISK):
             raise WorkspaceError("The configured snapshot exceeds the CPU workspace authorization.")
@@ -224,9 +224,11 @@ def artifact_workspace(
         deadline = time.monotonic() + wall_minutes * 60
         name = f"cataron-{identity}"
         labels = {"cataron-task": identity}
+        domains = ",".join(browser_domains) or None
         try:
             sandbox = daytona.create(CreateSandboxFromSnapshotParams(
-                name=name, snapshot=snapshot.id, public=False, network_block_all=True,
+                name=name, snapshot=snapshot.id, public=False, network_block_all=not domains,
+                domain_allow_list=domains,
                 labels=labels, ttl_minutes=wall_minutes, auto_stop_interval=idle_minutes,
                 auto_delete_interval=0, queue_timeout=1,
             ), timeout=30)
@@ -242,7 +244,8 @@ def artifact_workspace(
             raise WorkspaceError("The workspace allocation did not finish in time.") from None
         try:
             check()
-            if (sandbox.public is not False or sandbox.network_block_all is not True or
+            if (sandbox.public is not False or sandbox.network_block_all is not (not domains) or
+                    (domains and set((sandbox.domain_allow_list or "").split(",")) != set(browser_domains)) or
                     sandbox.auto_stop_interval != idle_minutes or sandbox.auto_delete_interval != 0 or
                     sandbox.gpu != 0 or not 0 < sandbox.cpu <= MAX_CPU or
                     not 0 < sandbox.memory <= MAX_MEMORY or not 0 < sandbox.disk <= MAX_DISK):
