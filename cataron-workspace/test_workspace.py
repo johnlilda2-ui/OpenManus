@@ -41,7 +41,7 @@ def test_private_cpu_configuration_verified_file_and_cleanup():
         assert workspace.write_document("output.json", '{"x":1}') == ("application/json", b'{"x":1}')
     params = provider.create.call_args.args[0]
     assert params.name == "cataron-" + UUID(TASK).hex
-    assert params.snapshot == "snapshot-id" and params.queue_timeout == 1
+    assert params.snapshot == "snapshot-id" and params.queue_timeout is None
     assert params.public is False and params.network_block_all
     assert params.ttl_minutes == 4 and params.auto_stop_interval == 2
     assert params.env_vars is None and params.secrets is None

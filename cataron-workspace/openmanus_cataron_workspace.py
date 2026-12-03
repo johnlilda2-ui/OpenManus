@@ -230,7 +230,7 @@ def artifact_workspace(
                 name=name, snapshot=snapshot.id, public=False, network_block_all=not domains,
                 domain_allow_list=domains,
                 labels=labels, ttl_minutes=wall_minutes, auto_stop_interval=idle_minutes,
-                auto_delete_interval=0, queue_timeout=1,
+                auto_delete_interval=0,
             ), timeout=30)
         except DaytonaTimeoutError:
             # Allocation may have succeeded. Recover only this task's named workspace.
